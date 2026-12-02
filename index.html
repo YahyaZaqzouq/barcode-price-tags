@@ -375,6 +375,8 @@
     <span class="pill" id="fileStatusPill"></span>
     <label for="fileInput" class="file-btn">رفع ملف المخزون</label>
     <input type="file" id="fileInput" accept=".xlsx,.xls,.csv" hidden>
+    <label for="listInput" class="file-btn" title="ملف Excel فيه أكواد أو باركودات الأصناف اللي عاوز تطبعها مرة واحدة">رفع قائمة أصناف للطباعة</label>
+    <input type="file" id="listInput" accept=".xlsx,.xls,.csv" hidden>
   </div>
 </header>
 
@@ -569,6 +571,7 @@ let supplierSel = '';
 let supHl = -1;
 let scanMode = { active:false, term:'' };
 let manualView = false;
+let listView = null;   // { file, items } — قائمة أصناف مرفوعة للطباعة مرة واحدة
 
 // strip leading zeros so "00012959" matches "12959"
 function normCode(v){ return String(v||'').replace(/\s+/g,'').replace(/^0+/,''); }
@@ -794,6 +797,7 @@ function categoryOf(r){
 
 function filteredRows(){
   if(scanMode.active) return rows.filter(matchesScan);
+  if(listView) return listView.items;
   if(manualView) return rows.filter(r => r.manual);
   const cat = catFilter.value;
   const sup = supplierSel;
@@ -918,6 +922,107 @@ fileInput.addEventListener('change', (e)=>{
   reader.readAsArrayBuffer(file);
 });
 
+// ---------- قائمة أصناف للطباعة مرة واحدة ----------
+// ملف Excel فيه كود الصنف أو الباركود (واختياري: الاسم والسعر).
+// كل صنف بيتدوّر عليه في مخزون الفرع فياخد اسمه وسعره الحالي، وزرار الضريبة بتاعه.
+// الصنف اللي مش في المخزون: لو الملف فيه اسمه وسعره بيتطبع منهم، غير كده بيتعد "مش لاقيه".
+const listInput = document.getElementById('listInput');
+
+function buildStockIndex(){
+  const byCode = new Map(), byBarcode = new Map(), byGtin = new Map();
+  for(const r of rows){
+    if(r.manual) continue;
+    if(r.code) byCode.set(normCode(r.code), r);
+    if(r.barcode) byBarcode.set(String(r.barcode).trim(), r);
+    if(r._gtin && r._gtin.length >= 8) byGtin.set(r._gtin, r);
+  }
+  return { byCode, byBarcode, byGtin };
+}
+
+function findStockRow(idx, code, barcode){
+  const c = normCode(code);
+  if(c && idx.byCode.has(c)) return idx.byCode.get(c);
+  for(const v of [barcode, code]){
+    const s = String(v||'').trim();
+    if(!s) continue;
+    if(idx.byBarcode.has(s)) return idx.byBarcode.get(s);
+    const g = gtinKey(s);
+    if(g && g.length >= 8 && idx.byGtin.has(g)) return idx.byGtin.get(g);
+    const linked = linkedCode(s);
+    if(linked && idx.byCode.has(linked)) return idx.byCode.get(linked);
+  }
+  return null;
+}
+
+listInput.addEventListener('change', (e)=>{
+  const file = e.target.files[0];
+  if(!file) return;
+  statusEl.className = 'status';
+  statusEl.textContent = 'جاري قراءة القائمة...';
+  const reader = new FileReader();
+  reader.onload = (ev)=>{
+    try{
+      const wb = XLSX.read(new Uint8Array(ev.target.result), {type:'array'});
+      const aoa = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], {header:1, raw:true, defval:''});
+      const hdr = findHeaderRow(aoa);
+      const m = hdr.map;
+      if(hdr.idx === -1 || (m.code === undefined && m.barcode === undefined && m.name === undefined)){
+        throw new Error('مش لاقي عمود كود الصنف أو الباركود في القائمة. خلي أول صف فيه عنوان زي «كود» أو «باركود».');
+      }
+      const idx = buildStockIndex();
+      const items = [], missing = [], seen = new Set();
+      let fromFile = 0;
+      for(const raw of aoa.slice(hdr.idx + 1)){
+        const r = mapRow(raw, m);
+        const code = String(r.code||'').trim(), barcode = String(r.barcode||'').trim(), name = String(r.name||'').trim();
+        if(!code && !barcode && !name) continue;
+        let hit = findStockRow(idx, code, barcode);
+        if(!hit){
+          const price = (typeof r.price === 'number') ? r.price : parseFloat(String(r.price||'').replace(/[^\d.\-]/g,''));
+          if(name && !isNaN(price)){
+            hit = { name, code: fixRef(code), barcode, price, fromList:true };
+            fromFile++;
+          }else{
+            missing.push(code || barcode || name);
+            continue;
+          }
+        }
+        const key = hit.code ? 'c:' + normCode(hit.code) : 'n:' + hit.name;
+        if(seen.has(key)) continue;   // نفس الصنف مكرر في القائمة: بطاقة واحدة
+        seen.add(key);
+        items.push(hit);
+      }
+      if(!items.length){
+        throw new Error(rows.length
+          ? 'ولا صنف من القائمة اتلقى في مخزون الفرع.'
+          : 'ارفع ملف مخزون الفرع الأول، أو خلي القائمة فيها اسم الصنف وسعره.');
+      }
+
+      scanMode = { active:false, term:'' };
+      barcodeSearch.value = '';
+      catFilter.value = '';
+      manualView = false;
+      hideLinkPanel();
+      listView = { file: file.name, items };
+      render();
+
+      let msg = `قائمة «${file.name}»: ${items.length} بطاقة جاهزة للطباعة.`;
+      if(fromFile) msg += ` منهم ${fromFile} مش في المخزون واتاخد اسمهم وسعرهم من القائمة.`;
+      statusEl.className = missing.length ? 'status err' : 'status';
+      if(missing.length){
+        const shown = missing.slice(0, 15).join('، ');
+        msg += ` مش لاقي ${missing.length} صنف: ${shown}${missing.length > 15 ? ' …' : ''}`;
+      }
+      statusEl.textContent = msg;
+    }catch(err){
+      statusEl.className = 'status err';
+      statusEl.textContent = 'خطأ في قراءة القائمة: ' + err.message;
+    }
+    listInput.value = '';
+  };
+  reader.readAsArrayBuffer(file);
+});
+
 // ---------- مخزون الفرع: بيتحفظ في المتصفح بعد الرفع، فلما تفتح الأداة تاني تلاقيه ----------
 const STOCK_KEY = 'priceTagStock';
 
@@ -932,6 +1037,7 @@ function applyStock(list, meta){
   rows = list;
   rows.forEach(r => { r._gtin = gtinKey(r.barcode); });
   manualView = false;
+  listView = null;
   populateSuppliers();
   populateCategories();
   sheetEl.innerHTML = '';
@@ -1203,6 +1309,11 @@ function render(){
   printBtn.disabled = list.length === 0;
   const parts = [];
   if(scanMode.active) parts.push(isCodeLike(scanMode.term) ? `باركود "${scanMode.term}"` : `بحث "${scanMode.term}"`);
+  if(listView && !scanMode.active){
+    // حالة القائمة بتتكتب من دالة رفع القائمة نفسها (فيها الأصناف اللي ما اتلقتش)
+    sheetEl.classList.toggle('single', list.length === 1);
+    return;
+  }
   if(catFilter.value) parts.push(`فئة "${catFilter.value}"`);
   if(supplierSel) parts.push(`مورد "${supplierSel}"`);
   if(parts.length){
@@ -1264,6 +1375,7 @@ function exitScan(){
   if(scanMode.active){ scanMode = { active:false, term:'' }; }
   hideLinkPanel();
   manualView = false;
+  listView = null;
   barcodeSearch.value = '';
 }
 
